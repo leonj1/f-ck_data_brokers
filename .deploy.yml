@@ -1,0 +1,22 @@
+version: 1
+service: fdb-mcp
+type: container
+target: railway
+spec:
+  replicas: 1
+  containerPort: 8080
+  artifact:
+    dockerfilePath: Dockerfile.railway
+  http:
+    healthCheck:
+      path: /healthz
+  env:
+    FDB_HOME: /data
+  secrets:
+    - FDB_MCP_TOKEN
+  volumes:
+    - name: data
+      mountPath: /data
+  rollback: true
+environments:
+  dev: {}

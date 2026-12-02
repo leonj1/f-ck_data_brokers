@@ -186,6 +186,8 @@ FDB_MCP_TOKEN="$(cat mcp-token)" docker run -d --name fdb-mcp \
 
 The `fdb-mcp-data` volume keeps your profile, drafts, and request history when you replace the container. Connect to `http://SERVER_ADDRESS:8765/mcp` with the same bearer token. If the host already uses port 8765, publish a different host port (for example `--publish 8766:8765`) and use that port in the client URL.
 
+To deploy the MCP server on Railway through Deployer, see [the deployment guide](DEPLOYMENT.md) for the dev configuration, persistent storage, and operator prerequisites.
+
 ## What the excuses mean
 
 | They say | It means | The tool does |

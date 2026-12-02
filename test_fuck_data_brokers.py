@@ -1199,6 +1199,9 @@ class Case(unittest.TestCase):
 
             try:
                 self.assertEqual(request(method='GET', path='/'), (200, {'status': 'ok', 'mcp': '/mcp'}))
+                self.assertEqual(request(method='GET', path='/healthz', extra={'Authorization': ''}),
+                                 (200, {'status': 'ok', 'mcp': '/mcp'}))
+                self.assertEqual(request(method='HEAD', path='/healthz', extra={'Authorization': ''}), (200, None))
                 self.assertEqual(rpc('tools/list', extra={'Authorization': ''})[0], 401)
                 self.assertEqual(rpc('tools/list', extra={'Authorization': 'Bearer wrong'})[0], 401)
                 self.assertEqual(rpc('tools/list', extra={'Origin': 'https://example.com'})[0], 403)
