@@ -13,8 +13,10 @@ import ssl
 import subprocess
 import tempfile
 import textwrap
+import threading
 import unittest
 import urllib.parse
+from http.client import HTTPConnection
 from pathlib import Path
 from unittest import mock
 
@@ -1165,6 +1167,65 @@ class Case(unittest.TestCase):
         self.assertEqual(json.loads(text)['kind'], 'refused')
         self.assertEqual(json.loads(call('fdb_status')[1])['requests'], 1)
         self.assertTrue(call('fdb_read_reply', ref='req-nope', text='x')[0])
+
+    def test_remote_mcp_authentication_and_manual_sending(self):
+        token = 'test-token-long-enough-for-the-server'
+        headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+                   'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-11-25'}
+        with fdb.HTTPServer(('127.0.0.1', 0), fdb.MCPHTTPHandler) as server:
+            server.token = token.encode('ascii')
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+
+            def request(payload=None, *, method='POST', path='/mcp', extra=None):
+                body = json.dumps(payload) if payload is not None else None
+                with contextlib.closing(HTTPConnection(*server.server_address, timeout=5)) as client:
+                    client.request(method, path, body, {**headers, **(extra or {})})
+                    reply = client.getresponse()
+                    raw = reply.read()
+                    return reply.status, json.loads(raw) if raw else None
+
+            def rpc(method, params=None, **kwargs):
+                message = {'jsonrpc': '2.0', 'method': method, **({'id': 1} if not method.startswith('notifications/') else {})}
+                if params is not None:
+                    message['params'] = params
+                return request(message, **kwargs)
+
+            def call(tool, **args):
+                status, reply = rpc('tools/call', {'name': tool, 'arguments': args})
+                self.assertEqual(status, 200)
+                self.assertFalse(reply['result']['isError'], reply)
+                return json.loads(reply['result']['content'][0]['text'])
+
+            try:
+                self.assertEqual(request(method='GET', path='/'), (200, {'status': 'ok', 'mcp': '/mcp'}))
+                self.assertEqual(rpc('tools/list', extra={'Authorization': ''})[0], 401)
+                self.assertEqual(rpc('tools/list', extra={'Authorization': 'Bearer wrong'})[0], 401)
+                self.assertEqual(rpc('tools/list', extra={'Origin': 'https://example.com'})[0], 403)
+                self.assertEqual(rpc('ping', extra={'MCP-Protocol-Version': 'invalid'})[0], 400)
+                self.assertEqual(request(method='GET')[0], 405)
+                self.assertEqual(request([])[0], 400)
+                status, hello = rpc('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '0'}})
+                self.assertEqual(status, 200)
+                self.assertEqual(hello['result']['protocolVersion'], '2025-11-25')
+                self.assertEqual(rpc('notifications/initialized'), (202, None))
+                status, listed = rpc('tools/list')
+                self.assertEqual(status, 200)
+                self.assertIn('fdb_pending_email', {tool['name'] for tool in listed['result']['tools']})
+
+                call('fdb_setup', name='Avery Exampleton', email='avery@example.com', place='canada_other')
+                call('fdb_add_broker', name='Example Broker', email='privacy@broker.example.com')
+                letter, = call('fdb_write_letters')['letters']
+                pending, = call('fdb_pending_email')['emails']
+                self.assertEqual(pending['ref'], letter['ref'])
+                self.assertEqual(pending['to'], 'privacy@broker.example.com')
+                self.assertEqual(pending['subject'], letter['subject'])
+                self.assertIn('Avery Exampleton', pending['body'])
+                call('fdb_mark_sent', refs=letter['ref'])
+                self.assertEqual(call('fdb_pending_email'), {'emails': [], 'next_offset': None})
+            finally:
+                server.shutdown()
+                serving.join()
 
     def test_an_ai_can_read_the_mailbox_over_mcp_only_with_the_persons_app_password(self):
         def call(tool, **args):

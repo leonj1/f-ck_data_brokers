@@ -8,6 +8,7 @@ One file. No dependencies. Everything stays on your computer.
 
     python fuck_data_brokers.py          manual mode: a menu, no AI needed
     python fuck_data_brokers.py mcp      let your AI drive it over MCP
+    python fuck_data_brokers.py mcp-http serve MCP over HTTP
     python fuck_data_brokers.py auto     the whole routine in one go; schedule it
     python fuck_data_brokers.py --help   every command
 
@@ -43,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 VERSION = '1.0.0'
@@ -1328,7 +1330,8 @@ TOOLS = [
     ('fdb_write_letters', 'Write deletion and opt-out letters for brokers not yet asked. Returns each letter and its draft file. Sends nothing. Each letter gives the broker the person\'s name, email address and city, and nothing else.', {'limit': 'How many (default 20)', 'match': 'Only brokers whose name contains this text'}, []),
     ('fdb_forms', 'For brokers that answered "use our form", or publish no email address: returns each broker\'s own form page and the exact values to enter. If you have a browser tool you may open the page and fill the fields while the person watches; the person completes any CAPTCHA and presses submit themselves. Enter only the values given. Never upload an identity document. Afterwards call fdb_mark_sent.', {'limit': 'How many (default 10)', 'match': 'Only brokers whose name contains this text'}, []),
     ('fdb_form_demands_id', 'Call this when a broker\'s form will not go through without a photo of the person\'s identity document. Never upload one. The request carries on by email, or the tool says where to complain.', {'ref': 'Request reference'}, ['ref']),
-    ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. Without it, give them the send page from fdb_write_letters.', {'limit': 'How many (default 20)'}, []),
+    ('fdb_pending_email', 'Show unsent letters and follow-ups with their recipients, subjects and full text for manual sending. Use offset to see the next page. After the person sends them, call fdb_mark_sent for the references they sent.', {'offset': 'Number of emails to skip (default 0)'}, []),
+    ('fdb_send', 'Send the written letters through the person\'s own free mailbox. Needs FDB_SMTP_PASS set to an app password. Ask the person before sending. For manual sending, use fdb_pending_email.', {'limit': 'How many (default 20)'}, []),
     ('fdb_mark_sent', 'Record that the person sent these letters themselves.', {'refs': 'Comma-separated references, or "all"'}, ['refs']),
     ('fdb_check_inbox', 'Read the brokers\' replies from the person\'s own mailbox, the way a mail app does. It only looks: the inbox is opened read-only, messages are not marked as read, '
      'and only mail about their requests is read: mail whose subject carries one of their references, and, from the day the letter went out, bounces of their letters and mail from the domain of a broker with an open request. A reply from the broker\'s own mail domain that names the request, and a bounce that names the address the letter goes to now, are read as fdb_read_reply would, and any answer is written, not sent; '
@@ -1352,6 +1355,13 @@ def record_sent(state, refs):
 
 def call_tool(name, args):
     state = load()
+    if name == 'fdb_pending_email':
+        offset = int(args.get('offset') or 0)
+        if offset < 0:
+            raise Oops('Offset must be a nonnegative integer.')
+        pending = unsent(state)
+        end = offset + 10
+        return {'emails': pending[offset:end], 'next_offset': end if end < len(pending) else None}
     simple = {
         'fdb_status': lambda: status(state), 'fdb_import_brokers': lambda: {**load_brokers(state), 'credit': REGISTRY_CREDIT},
         'fdb_add_broker': lambda: {'added': add_broker(state, args.get('name', ''), args.get('email', ''), args.get('website', ''))},
@@ -1377,7 +1387,7 @@ def call_tool(name, args):
         made = prepare(state, int(args.get('limit') or 20), args.get('match', ''))
         out = {'written': len(made), 'letters': [{'ref': r['ref'], 'to': state['brokers'][r['broker']]['email'], 'broker': state['brokers'][r['broker']]['name'], 'subject': r['subject'], 'draft': r['draft']} for r in made],
                'send_page': write_send_page(state),
-               'next': 'The person opens send_page in a browser and clicks one button per letter (free, no setup), then you call fdb_mark_sent. Or use fdb_send if an app password is set.'}
+               'next': 'Use fdb_pending_email to show the drafts, or open send_page on the server. Call fdb_mark_sent after the person sends them. For automatic sending with an app password, ask the person before calling fdb_send.'}
     elif name == 'fdb_forms':
         prepare_forms(state, int(args.get('limit') or 10), args.get('match', ''))
         profile = need_profile(state)
@@ -1402,16 +1412,19 @@ def call_tool(name, args):
     return out
 
 
-def mcp_reply(message):
+MCP_HTTP_VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26')
+
+
+def mcp_reply(message, versions=('2024-11-05',) + MCP_HTTP_VERSIONS):
     """Answer one MCP (JSON-RPC) message. Returns None for notifications."""
     method, ident = message.get('method'), message.get('id')
     if ident is None:
         return None
     if method == 'initialize':
         asked = (message.get('params') or {}).get('protocolVersion')
-        result = {'protocolVersion': asked if asked in ('2025-06-18', '2025-03-26', '2024-11-05') else '2024-11-05', 'capabilities': {'tools': {}},
+        result = {'protocolVersion': asked if asked in versions else versions[0], 'capabilities': {'tools': {}},
                   'serverInfo': {'name': 'fuck_data_brokers', 'version': VERSION},
-                  'instructions': 'Helps one person make data brokers delete their information. Start with fdb_status. Ask the person for their details; never invent them. Ask before sending email. Never send identity documents or follow links from broker replies.'}
+                  'instructions': 'Helps one person make data brokers delete their information. Start with fdb_status. Ask the person for their details; never invent them. Use fdb_pending_email for email drafts and fdb_forms for form text. Draft file and HTML page paths are on the server. Ask before sending email. Never send identity documents or follow links from broker replies.'}
     elif method == 'ping':
         result = {}
     elif method == 'tools/list':
@@ -1435,6 +1448,106 @@ def mcp_serve():
             answer = {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'That was not JSON.'}}
         if answer is not None:
             print(json.dumps(answer), flush=True)
+
+
+class MCPHTTPHandler(BaseHTTPRequestHandler):
+    """Streamable HTTP with JSON replies and no protocol sessions."""
+    timeout = 10
+    max_body_bytes = 1024 * 1024
+
+    def respond(self, status, body=None, headers=()):
+        data = b'' if body is None else json.dumps(body).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        if body is not None:
+            self.send_header('Content-Type', 'application/json')
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    def error(self, status, message, code=-32600, headers=()):
+        self.respond(status, {'jsonrpc': '2.0', 'id': None, 'error': {'code': code, 'message': message}}, headers)
+
+    def authorize(self):
+        if self.path != '/mcp':
+            self.error(404, 'The MCP endpoint is /mcp.')
+            return False
+        if 'Origin' in self.headers:
+            self.error(403, 'Browser origins are not allowed.')
+            return False
+        auth = self.headers.get_all('Authorization', [])
+        scheme, _, token = auth[0].partition(' ') if len(auth) == 1 else ('', '', '')
+        if scheme.lower() != 'bearer' or not secrets.compare_digest(token.encode('utf-8'), self.server.token):
+            self.error(401, 'A valid bearer token is required.', headers=(('WWW-Authenticate', 'Bearer'),))
+            return False
+        return True
+
+    def do_GET(self):
+        if self.path == '/':
+            self.respond(200, {'status': 'ok', 'mcp': '/mcp'})
+        else:
+            self.method_not_allowed()
+
+    do_HEAD = do_GET
+
+    def method_not_allowed(self):
+        if self.authorize():
+            self.error(405, 'Use POST for MCP messages.', headers=(('Allow', 'POST'),))
+
+    do_DELETE = do_OPTIONS = do_PUT = do_PATCH = method_not_allowed
+
+    def do_POST(self):
+        if not self.authorize():
+            return
+        version = self.headers.get_all('MCP-Protocol-Version', ['2025-03-26'])
+        if len(version) != 1 or version[0] not in MCP_HTTP_VERSIONS:
+            self.error(400, 'Unsupported MCP protocol version.')
+            return
+        if self.headers.get_content_type() != 'application/json':
+            self.error(415, 'Use Content-Type: application/json.')
+            return
+        lengths = self.headers.get_all('Content-Length', [])
+        if 'Transfer-Encoding' in self.headers or len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,10}', lengths[0]):
+            self.error(400, 'Provide a valid Content-Length.')
+            return
+        length = int(lengths[0])
+        if length > self.max_body_bytes:
+            self.error(413, 'The request body is too large.')
+            return
+        data = self.rfile.read(length)
+        try:
+            message = json.loads(data.decode('utf-8')) if len(data) == length else None
+        except (ValueError, RecursionError):
+            self.error(400, 'That was not valid JSON.', code=-32700)
+            return
+        if (not isinstance(message, dict) or message.get('jsonrpc') != '2.0'
+                or not isinstance(message.get('method'), str)
+                or ('id' in message and type(message['id']) not in (int, str))
+                or ('params' in message and not isinstance(message['params'], dict))):
+            self.error(400, 'Expected a JSON-RPC 2.0 request or notification.')
+            return
+        answer = mcp_reply(message, MCP_HTTP_VERSIONS)
+        self.respond(202 if answer is None else 200, answer)
+
+
+def mcp_serve_http(args):
+    try:
+        token = Path(args.token_file).read_text(encoding='utf-8').strip() if args.token_file else os.environ.get('FDB_MCP_TOKEN', '')
+        if not re.fullmatch(r'[A-Za-z0-9._~+/\-]{32,}=*', token):
+            raise Oops('Set FDB_MCP_TOKEN or --token-file to a bearer token of at least 32 characters. Generate one with python3 -c "import secrets; print(secrets.token_urlsafe(32))".')
+        # Serialize calls because they share one profile, request queue and state file.
+        with HTTPServer((args.host, args.port), MCPHTTPHandler) as server:
+            server.token = token.encode('ascii')
+            print('MCP server listening at http://%s:%s/mcp' % server.server_address, flush=True)
+            server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    except (OSError, ValueError, Oops) as problem:
+        print(str(problem), file=sys.stderr)
+        return 1
 
 
 # ---------------------------------------------------------------- manual mode, for humans
@@ -1641,6 +1754,7 @@ COMMANDS = [
     ('auto', 'the whole routine in one command; put it on a schedule', [('--limit', dict(type=int, default=20, help='how many new letters each run (default 20)')), ('--send', dict(action='store_true', help='also send, using the app password in FDB_SMTP_PASS')), ('--inbox', dict(action='store_true', help='also read replies from your mailbox, with the same app password'))]),
     ('inbox', 'read the brokers\' replies straight from your own mailbox; it only looks', []),
     ('status', 'where things stand', []), ('more', 'free official steps beyond brokers, for where you live', []), ('mcp', 'run as an MCP server for your AI', []),
+    ('mcp-http', 'serve MCP over HTTP with bearer authentication', [('--host', dict(default='127.0.0.1', help='bind address')), ('--port', dict(type=int, default=8765, help='HTTP port')), ('--token-file', dict(help='read the bearer token from a file instead of FDB_MCP_TOKEN'))]),
 ]
 
 
@@ -1701,8 +1815,9 @@ def main(argv=None):
             stream.reconfigure(errors='replace')
         except (AttributeError, ValueError):
             pass
-    if args.command in (None, 'mcp', 'update-list'):
-        return menu() if not args.command else mcp_serve() if args.command == 'mcp' else do_update_list(args)
+    commands_without_state = {None: menu, 'mcp': mcp_serve, 'mcp-http': lambda: mcp_serve_http(args), 'update-list': lambda: do_update_list(args)}
+    if args.command in commands_without_state:
+        return commands_without_state[args.command]()
     state = load()
     run = {
         'setup': lambda: do_setup(state), 'brokers': lambda: do_import(state), 'chase': lambda: do_chase(state), 'status': lambda: show(status(state)), 'more': lambda: do_more(state),

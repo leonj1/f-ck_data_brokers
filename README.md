@@ -157,6 +157,22 @@ If your AI has a browser, it can fill in a broker's form while you watch. You st
 
 They used AI to build a file on you. Use AI to make them delete it.
 
+### Connect to an MCP server on another machine
+
+Start the HTTP server on the machine that will store your profile, drafts, and request history. Generate and save a bearer token on that machine:
+
+```sh
+umask 077
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > mcp-token
+python3 fuck_data_brokers.py mcp-http --host 0.0.0.0 --port 8765 --token-file mcp-token
+```
+
+You can also set `FDB_MCP_TOKEN` in the server's environment and omit `--token-file`. Set `FDB_HOME` to a dedicated data directory if you want to keep the server's data separate from other runs.
+
+In your MCP client, select **Streamable HTTP**, enter `http://SERVER_ADDRESS:8765/mcp`, and set the `Authorization` header to `Bearer YOUR_TOKEN`, using the value in `mcp-token`. The server supports MCP `2025-03-26`, `2025-06-18`, and `2025-11-25`. Your client needs to support a custom bearer header. Keep plain HTTP on a trusted private network, or use the default loopback bind behind an HTTPS reverse proxy that forwards the `Authorization` header.
+
+Each server instance serves one person's profile. Call `fdb_setup` to enter it, `fdb_write_letters` to make drafts, and `fdb_pending_email` to retrieve recipients, subjects, and full draft text. After you send the emails from your own mailbox, use `fdb_mark_sent` with the references you sent. Use `fdb_forms` for the text to paste into broker forms. The HTML pages and `.eml` files stay on the server.
+
 ## What the excuses mean
 
 | They say | It means | The tool does |
