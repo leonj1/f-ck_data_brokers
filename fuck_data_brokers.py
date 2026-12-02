@@ -1486,7 +1486,7 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
-        if self.path == '/':
+        if self.path in ('/', '/healthz'):
             self.respond(200, {'status': 'ok', 'mcp': '/mcp'})
         else:
             self.method_not_allowed()

@@ -1,0 +1,16 @@
+FROM python:3.13-slim-bookworm
+
+ENV FDB_HOME=/data PYTHONUNBUFFERED=1
+WORKDIR /app
+
+RUN useradd --uid 10001 --user-group --no-create-home --home-dir "$FDB_HOME" fdb \
+    && install -d -m 0700 -o fdb -g fdb "$FDB_HOME"
+
+COPY --chmod=0644 fuck_data_brokers.py brokers.json more_brokers.json platforms.json learned.json docker_entrypoint.py ./
+
+# Initialize Railway's root-owned volume, then drop privileges before serving MCP.
+USER root
+EXPOSE 8080
+STOPSIGNAL SIGINT
+ENTRYPOINT ["python", "/app/docker_entrypoint.py"]
+CMD ["mcp-http", "--host", "0.0.0.0", "--port", "8080"]

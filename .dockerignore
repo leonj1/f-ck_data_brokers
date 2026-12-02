@@ -4,3 +4,4 @@
 !more_brokers.json
 !platforms.json
 !learned.json
+!docker_entrypoint.py

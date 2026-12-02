@@ -1,0 +1,140 @@
+name: Deploy dev through Deployer
+
+on:
+  workflow_dispatch:
+    inputs:
+      prerequisites_confirmed:
+        description: Operator confirmed token exchange, repository access, Railway infrastructure and environments
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DEPLOYER_URL: https://deployer.dapidi.com
+      TOKEN_EXCHANGE_URL: https://gh-token-exchange.dapidi.com
+      OIDC_AUDIENCE: https://internal.dapidi.com
+      ENVIRONMENT: dev
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require operator confirmation and the default branch
+        env:
+          PREREQUISITES_CONFIRMED: ${{ inputs.prerequisites_confirmed }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          test "$PREREQUISITES_CONFIRMED" = true || {
+            echo 'Confirm the prerequisites in DEPLOYMENT.md before dispatching.'; exit 1;
+          }
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" || {
+            echo 'Railway deployments must run from the default branch.'; exit 1;
+          }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Parse the complete manifest
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet PyYAML==6.0.3
+          python - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          import yaml
+          manifest = yaml.safe_load(Path('.deploy.yml').read_text())
+          assert manifest['version'] == 1
+          assert re.fullmatch(r'[a-z][a-z0-9-]*', manifest['service'])
+          assert manifest['type'] == 'container' and manifest['target'] == 'railway'
+          assert set(manifest['environments']) == {'dev'}
+          assert manifest['spec']['artifact']['dockerfilePath'] == 'Dockerfile.railway'
+          Path(os.environ['RUNNER_TEMP'], 'manifest.json').write_text(json.dumps(manifest))
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              output.write('SERVICE=' + manifest['service'] + '\n')
+          PY
+      - name: Run application tests
+        run: python -m unittest
+      - name: Build and check the Railway image
+        run: |
+          set -euo pipefail
+          docker build -f Dockerfile.railway -t fdb-mcp:deploy .
+          volume="fdb-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          container="$volume"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true; docker volume rm "$volume" >/dev/null 2>&1 || true' EXIT
+          docker volume create "$volume" >/dev/null
+          # The fresh volume is root-owned, like Railway's mount. The app must write as fdb.
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fdb_setup","arguments":{"name":"Avery Exampleton","email":"avery@example.com","place":"canada_other"}}}' \
+            | docker run --rm -i --mount "source=$volume,target=/data" fdb-mcp:deploy mcp \
+            | jq -e '.result.isError == false'
+          # A second container must see the saved profile on the same volume.
+          docker run --rm --mount "source=$volume,target=/data" fdb-mcp:deploy status | grep -F 'Avery Exampleton'
+          docker run --rm --mount "source=$volume,target=/data" --entrypoint python fdb-mcp:deploy \
+            -c 'import os; s=os.stat("/data"); assert s.st_uid == 10001 and s.st_mode & 0o777 == 0o700'
+          export FDB_MCP_TOKEN
+          FDB_MCP_TOKEN=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          echo "::add-mask::$FDB_MCP_TOKEN"
+          docker run -d --name "$container" --env FDB_MCP_TOKEN \
+            --publish 127.0.0.1:8080:8080 --mount "source=$volume,target=/data" fdb-mcp:deploy
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz > "$RUNNER_TEMP/health.json"; then break; fi
+            sleep 1
+          done
+          jq -e '.status == "ok"' "$RUNNER_TEMP/health.json"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/mcp \
+            -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+          test "$code" = 401
+          curl -fsS http://127.0.0.1:8080/mcp -H "Authorization: Bearer $FDB_MCP_TOKEN" \
+            -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+            | jq -e '.result.tools | length > 0'
+      - name: Exchange GitHub OIDC and deploy the commit
+        run: |
+          set -euo pipefail
+          github_jwt=$(curl -fsSG --connect-timeout 15 --max-time 60 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            --data-urlencode "audience=$OIDC_AUDIENCE" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -er .value)
+          echo "::add-mask::$github_jwt"
+          jwt=$(jq -n --arg token "$github_jwt" '{github_token:$token}' | \
+            curl -fsS --connect-timeout 15 --max-time 60 -X POST "$TOKEN_EXCHANGE_URL/token" \
+              -H 'Content-Type: application/json' --data-binary @- | jq -er .access_token)
+          echo "::add-mask::$jwt"
+          # Railway builds this default-branch SHA. No artifact upload is needed.
+          jq -n --slurpfile manifest "$RUNNER_TEMP/manifest.json" \
+            --arg repository "$GITHUB_REPOSITORY" --arg ref "$GITHUB_SHA" \
+            --arg key "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            '{manifest:$manifest[0],repository:$repository,ref:$ref,artifact:"",idempotencyKey:$key}' \
+            > "$RUNNER_TEMP/deploy.json"
+          deploy_url="$DEPLOYER_URL/services/$SERVICE/environments/$ENVIRONMENT/deploys"
+          ulid=$(curl -fsS --connect-timeout 15 --max-time 120 -X POST "$deploy_url" \
+            -H "Authorization: Bearer $jwt" -H 'Content-Type: application/json' \
+            --data-binary @"$RUNNER_TEMP/deploy.json" | jq -er .ulid)
+          echo "Deploy: $ulid"
+          deadline=$((SECONDS + 1800))
+          while (( SECONDS < deadline )); do
+            curl -fsS --connect-timeout 15 --max-time 60 \
+              -H "Authorization: Bearer $jwt" "$deploy_url/$ulid" > "$RUNNER_TEMP/status.json"
+            status=$(jq -er .status "$RUNNER_TEMP/status.json")
+            case "$status" in
+              succeeded)
+                jq '{ulid,status,publicDomain,steps}' "$RUNNER_TEMP/status.json"
+                exit 0 ;;
+              locked|conflicted|missing-secrets|rolled-back|failed-not-rolled-back|rollback-failed)
+                jq '{ulid,status,steps}' "$RUNNER_TEMP/status.json"
+                exit 1 ;;
+            esac
+            sleep 5
+          done
+          echo "Timed out waiting for Deploy $ulid"; exit 1
