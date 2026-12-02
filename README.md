@@ -173,6 +173,19 @@ In your MCP client, select **Streamable HTTP**, enter `http://SERVER_ADDRESS:876
 
 Each server instance serves one person's profile. Call `fdb_setup` to enter it, `fdb_write_letters` to make drafts, and `fdb_pending_email` to retrieve recipients, subjects, and full draft text. After you send the emails from your own mailbox, use `fdb_mark_sent` with the references you sent. Use `fdb_forms` for the text to paste into broker forms. The HTML pages and `.eml` files stay on the server.
 
+#### Run the HTTP server in Docker
+
+From the checkout, build the image and start a container using the `mcp-token` file generated above:
+
+```sh
+docker build -t fdb-mcp .
+FDB_MCP_TOKEN="$(cat mcp-token)" docker run -d --name fdb-mcp \
+  --restart unless-stopped --env FDB_MCP_TOKEN \
+  --publish 8765:8765 --volume fdb-mcp-data:/data fdb-mcp
+```
+
+The `fdb-mcp-data` volume keeps your profile, drafts, and request history when you replace the container. Connect to `http://SERVER_ADDRESS:8765/mcp` with the same bearer token. If the host already uses port 8765, publish a different host port (for example `--publish 8766:8765`) and use that port in the client URL.
+
 ## What the excuses mean
 
 | They say | It means | The tool does |
